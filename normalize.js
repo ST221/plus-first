@@ -1,18 +1,12 @@
 'use strict';
 // Phone numbers to E.164, one pass over the bytes, no strings.
 //
-// The digits of a line go to a small buffer. The prefix, the calling code, the trunk 0 and the
+// One small loop takes a line through a table of states, up to its end, and stores the digits of
+// the number in a small buffer. The prefix, the calling code, the trunk 0 and the
 // length are then worked out by arithmetic and tables, so that a line takes one hard-to-predict
 // branch, its end, in place of ten. INVALID stands before the digits in the buffer, so that good
 // and bad lines are answered by the same copy.
 const fs = require('fs');
-
-// What a byte means in the number part: 0 noise, 1 digit, 2 line feed, 3 plus, 4 anything else.
-const kind = new Uint8Array(256).fill(4);
-for (const c of ' \t-./()\r') kind[c.charCodeAt(0)] = 0; // a CR stands only before the LF
-for (let c = 48; c < 58; c++) kind[c] = 1;
-kind[10] = 2;
-kind[43] = 3;
 
 // Each calling code with a number: bit k stands for a national number of k digits, bit 12 for a
 // trunk prefix 0. For example 44 has the trunk prefix and 9 or 10 digits: 4096 + 512 + 1024. (Numbers,
@@ -45,71 +39,68 @@ lead.fill(200, 0, 100);
 lead.fill(2, 0, 10);
 lead[11] = 3;
 
-// The rest of a line from its first letter, # or bad character on: next[state * 13 + class]
-// is the next state times 13.
-// Classes: 0 other, 1 blank, 2 digit, 3 line feed, 4 #, 5 dot, 6-12 the letters x e t n s i o.
-// States: 0 start, 1-7 inside "ext" and "extension", 8 "ext", 9 a whole marker, 10-15 one to six
-// digits, 16 blanks after them, 17 no extension. 234 and 235 end the line: good and INVALID.
+// A line runs through states: next[now + class] is 32 times the next state, plus 1 if the byte
+// belongs to the number, which only a digit and a first plus do. The classes are even, and each row
+// holds every entry twice, so that this 1 may stay in while the next entry is looked up.
+// Classes: 0 other, 2 blank, 4 digit, 6 line feed, 8 #, 10 dot, 12-24 the letters x e t n s i o,
+// 26 hyphen, slash or bracket, 28 plus.
+// States: 0 the start, 1 in the number, 2-8 inside "ext" and "extension", 9 "ext", 10 a whole marker,
+// 11-16 one to six digits, 17 blanks after them, 18 no extension. 19 and 20 end the line: good, INVALID.
 const what = new Uint8Array(256);
-what[32] = what[9] = what[13] = 1;
-for (let c = 48; c < 58; c++) what[c] = 2;
-what[10] = 3;
-what[35] = 4;
-what[46] = 5;
+what[32] = what[9] = what[13] = 2; // a CR stands only before the LF
+for (let c = 48; c < 58; c++) what[c] = 4;
+what[10] = 6;
+what[35] = 8;
+what[46] = 10;
+what[45] = what[47] = what[40] = what[41] = 26;
+what[43] = 28;
 for (let k = 0; k < 7; k++) {
   const c = 'xetnsio'.charCodeAt(k);
-  what[c] = what[c - 32] = 6 + k;
+  what[c] = what[c - 32] = 12 + 2 * k;
 }
-const next = new Uint8Array(18 * 13).fill(17 * 13);
-for (let state = 0; state < 18; state++) next[state * 13 + 3] = 235;
-const rules = [
-  [0, 6, 9], [0, 4, 9], [0, 7, 1], [1, 6, 2], [2, 8, 8], // x, #, e-x-t
-  [8, 7, 3], [3, 9, 4], [4, 10, 5], [5, 11, 6], [6, 12, 7], [7, 9, 9], // e-n-s-i-o-n
-  [8, 5, 9], [8, 1, 9], [9, 1, 9], [8, 2, 10], [9, 2, 10], // a dot, blanks, the first digit
-  [16, 1, 16], [16, 3, 18],
+const next = new Uint16Array(19 * 32).fill(18 * 32);
+const rules = [ // state, class, next state
+  0, 2, 0, 0, 10, 0, 0, 26, 0, 1, 2, 1, 1, 10, 1, 1, 26, 1, // noise
+  0, 6, 19, 1, 6, 19, 0, 8, 10, 1, 8, 10, 0, 12, 10, 1, 12, 10, 0, 14, 2, 1, 14, 2, // the end, #, x, e
+  2, 12, 3, 3, 16, 9, 9, 14, 4, 4, 18, 5, 5, 20, 6, 6, 22, 7, 7, 24, 8, 8, 18, 10, // x-t, e-n-s-i-o-n
+  9, 10, 10, 9, 2, 10, 10, 2, 10, 9, 4, 11, 10, 4, 11, // a dot, blanks, the first digit
+  11, 4, 12, 12, 4, 13, 13, 4, 14, 14, 4, 15, 15, 4, 16, 17, 2, 17, // up to six digits, blanks
 ];
-for (const [state, what, to] of rules) next[state * 13 + what] = to * 13;
-for (let state = 10; state < 16; state++) {
-  next[state * 13 + 1] = 16 * 13;
-  if (state < 15) next[state * 13 + 2] = (state + 1) * 13;
-  next[state * 13 + 3] = 18 * 13;
+for (let k = 0; k < rules.length; k += 3) {
+  const at = rules[k] * 32 + rules[k + 1];
+  next[at] = next[at + 1] = rules[k + 2] * 32;
 }
+for (let state = 2; state < 19; state++) {
+  const at = state * 32;
+  next[at + 6] = next[at + 7] = (state > 10 && state < 18 ? 19 : 20) * 32; // the line feed
+  if (state > 10 && state < 17) next[at + 2] = next[at + 3] = 17 * 32;
+}
+for (const at of [4, 28, 36]) next[at] = next[at + 1] = 33; // digits of the number, a first plus
 
 // Reads the lines of a from i to end, writes their answers to out from o on, returns the new o.
 // d holds INVALID at 0, a "1" at 11 and the digits of the line from 12 on; outs and ds are views of
-// out and d that copy four bytes at a time. (x - 1 >>> 31 is 1 when x is 0, and
+// out and d that copy eight or four bytes at a time. (x - 1 >>> 31 is 1 when x is 0, and
 // x - y >>> 31 is 1 when x is less than y.) The first idle turns of the loop do nothing: see below.
-function run(a, i, end, out, o, d, kind, plan, lead, what, next, idle, outs, ds) {
+function run(a, i, end, out, o, d, plan, lead, what, next, idle, outs, ds) {
   while (i < end) {
     if (idle > 0) {
       idle--;
       continue;
     }
-    let plus = (a[i] ^ 43) - 1 >>> 31;
-    i += plus;
     let p = 12;
-    for (;;) {
-      let c = a[i++];
-      let k = kind[c];
-      while (k < 2) {
-        d[p] = c; // stored always, kept if it is a digit
-        p += k;
-        c = a[i++];
-        k = kind[c];
-      }
-      if (k === 2) break;
-      if (k === 3 && p === 12 && plus === 0) plus = 1;
-      else {
-        let state = next[what[c]];
-        while (state < 234) state = next[state + what[a[i++]]];
-        if (state !== 234) p = 12; // no digits: INVALID
-        break;
-      }
-    }
+    let state = 0;
+    do {
+      const c = a[i++];
+      d[p] = c; // stored always, kept if it belongs to the number
+      state = next[state + what[c]];
+      p += state & 1;
+    } while (state < 608);
+    if (state !== 608) p = 12; // no digits: INVALID
     // The number begins at q. Ten digits, no plus, the first 2 to 9: at the 1 before them.
     const first = d[12];
-    const ten = (p ^ 22) - 1 >>> 31 & 49 - first >>> 31 & (plus ^ 1);
-    const q = 12 - ten + (lead[first * 100 + d[13] * 10 + d[14] - 5328 & 1023] & plus - 1);
+    const plus = (first ^ 43) - 1 >>> 31;
+    const ten = (p ^ 22) - 1 >>> 31 & 49 - first >>> 31;
+    const q = 12 + plus - ten + (lead[first * 100 + d[13] * 10 + d[14] - 5328 & 1023] & plus - 1);
     const x = d[q];
     const y = d[q + 1];
     const z = d[q + 2];
@@ -123,8 +114,7 @@ function run(a, i, end, out, o, d, kind, plan, lead, what, next, idle, outs, ds)
     outs.setUint32(o, 43 << 24 | x << 16 | y << 8 | z);
     o += 1 + code & -good;
     const from = r & -good; // d begins with INVALID
-    outs.setUint32(o, ds.getUint32(from));
-    outs.setUint32(o + 4, ds.getUint32(from + 4));
+    outs.setFloat64(o, ds.getFloat64(from)); // eight bytes, then three
     outs.setUint32(o + 8, ds.getUint32(from + 8));
     o += 7 + (size - 7 & -good);
     out[o++] = 10;
@@ -186,7 +176,7 @@ const sample = Buffer.from(`+1 (212) 555-0123 x12
 
 function idleTurns(lines) {
   const from = process.hrtime();
-  run(lines, 0, 1, answers, 0, digits, kind, plan, lead, what, next, TURNS, outs, ds); // then one line
+  run(lines, 0, 1, answers, 0, digits, plan, lead, what, next, TURNS, outs, ds); // then one line
   const [seconds, rest] = process.hrtime(from);
   return seconds * 1e9 + rest;
 }
@@ -199,7 +189,7 @@ function warmUp() {
     if (k === 3 && time * 2 < slow) return; // compiled already: this thread was held up
     slow = Math.min(slow, time);
     // Not the first time only: V8 starts to note what it sees after a call or two.
-    run(lines, 0, lines.length, answers, 0, digits, kind, plan, lead, what, next, 0, outs, ds);
+    run(lines, 0, lines.length, answers, 0, digits, plan, lead, what, next, 0, outs, ds);
   }
   const nap = new Int32Array(new SharedArrayBuffer(4));
   for (let k = 0; k < 40; k++) {
@@ -211,7 +201,7 @@ function warmUp() {
 fill();
 if (have > 65536) warmUp();
 while (have > 0) {
-  total = run(text, 0, have, answers, 0, digits, kind, plan, lead, what, next, 0, outs, ds);
+  total = run(text, 0, have, answers, 0, digits, plan, lead, what, next, 0, outs, ds);
   for (let done = 0; done < total;) done += fs.writeSync(to, answers, done, total - done);
   total = 0;
   fill();

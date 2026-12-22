@@ -19,16 +19,15 @@ input line. The bounty's rules define the 46 calling codes, their trunk prefixes
 ## How it works
 
 - **One pass over the bytes, no strings.** The digits of a line go to a small buffer.
-- **No branch between digits and noise.** Every character is stored; the write position then moves
-  on by 1 for a digit and by 0 for a blank, bracket, dot, slash or hyphen. Phone numbers mix the two
-  at random, so a branch there would be mispredicted all the time.
+- **One loop a line, no branch on what a byte is.** A table takes the line from state to state: the
+  number, the letters of "ext" and "extension", up to six digits, the end. Every byte is stored; the
+  write position then moves on by 1 for a digit of the number and by 0 for anything else. Phone
+  numbers mix digits and noise at random, so a branch there would be mispredicted all the time.
 - **One decision a line.** A table by the first three digits says what to drop (00, 011); a second
   one gives the size of the calling code, its trunk prefix, the allowed lengths and the lowest first
   digit, packed into one integer. Arithmetic on these ends
   in 1 for good or 0 for INVALID. The word INVALID stands ready before the digits, and that number
   only decides where the copy starts and how far the output moves on: no branch there either.
-- **A state table for extensions.** From the first letter or # on, a line runs through 18 states
-  that accept x, ext, ext., extension or #, blanks, one to six digits, blanks.
 - **Small and early compiled.** A run lasts a few milliseconds, so V8's own work counts. V8 compiles a
   loop once it has gone round often enough, so a few made-up lines show it every path and idle turns
   do the rest; none of the file is scanned in slow code. The program then leaves the CPU to the
