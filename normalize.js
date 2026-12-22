@@ -1,9 +1,9 @@
 'use strict';
 // Phone numbers to E.164, one pass over the bytes, no strings.
 //
-// Digits are copied straight to where the answer will stand, so many answers are finished when the
-// line ends. Copying a character and moving on by 0 (noise) or 1 (digit) needs no branch between
-// the two, and extensions are read by a small state table.
+// The digits of a line go to a small buffer. The prefix, the calling code, the trunk 0 and the
+// length are then worked out by arithmetic and tables, so that a line takes one hard-to-predict
+// branch, good or INVALID, in place of ten.
 const fs = require('fs');
 
 // What a byte means in the number part: 0 noise, 1 digit, 2 line feed, 3 plus, 4 anything else.
@@ -20,17 +20,24 @@ const table = `1 n 10|20 0 8 9 10|27 0 9|30 n 10|31 0 9|32 0 8 9|33 0 9|34 n 9|3
 |94 0 9|212 0 9|234 0 8 10|254 0 9|351 n 9|353 0 7 8 9|380 0 9|420 n 9|852 n 8|886 0 8 9|966 0 9|971 0 8 9
 |972 0 8 9`;
 
-// By the first three digits of a number: bits 0-1 the size of its calling code, 6-11 the lengths
-// allowed, 12 the trunk prefix, 13 and up the lowest byte the national number may begin with.
-const plan = new Int32Array(1000);
+// By the first three digits of a number: bits 6-11 the lengths allowed, 12 the trunk prefix, 13-19
+// the lowest byte the national number may begin with, 20-21 the size of the calling code.
+const plan = new Int32Array(1024);
 for (const row of table.split('|')) {
   const [code, trunk, ...sizes] = row.trim().split(' ');
   const lowest = code === '1' ? 50 : code === '39' ? 48 : 49;
-  let bits = code.length + (trunk === '0' ? 4096 : 0) + (lowest << 13);
+  let bits = (code.length << 20) + (trunk === '0' ? 4096 : 0) + (lowest << 13);
   for (const size of sizes) bits += 1 << +size;
   const span = 10 ** (3 - code.length);
   plan.fill(bits, +code * span, (+code + 1) * span);
 }
+
+// How many digits stand before the calling code in a number without a plus, by its first three:
+// 00 and 011 are dropped; any other 0 leads past all the digits, which makes the number INVALID.
+const lead = new Uint8Array(1024);
+lead.fill(200, 0, 100);
+lead.fill(2, 0, 10);
+lead[11] = 3;
 
 // The rest of a line from its first letter, # or bad character on: next[state * 16 + class].
 // Classes: 0 other, 1 blank, 2 digit, 3 line feed, 4 #, 5 dot, 6-12 the letters x e t n s i o.
@@ -62,105 +69,108 @@ for (let state = 10; state < 16; state++) {
 }
 
 // Reads the lines of a from i to end, writes their answers to out from o on, returns the new o.
-function run(a, i, end, out, o) {
+// d holds a "1" at 3 and the digits of the line from 4 on. (x - 1 >>> 31 is 1 when x is 0, and
+// x - y >>> 31 is 1 when x is less than y.)
+function run(a, i, end, out, o, d, kind, plan, lead, what, next) {
   while (i < end) {
-    // Without a plus the likeliest answer is +1 and the ten digits: leave room for the 1.
-    let plus = a[i] === 43;
-    let s = o + 2;
-    if (plus) {
-      s = o + 1;
-      i++;
-    }
-    let p = s;
-    let good = true;
+    let plus = (a[i] ^ 43) - 1 >>> 31;
+    i += plus;
+    let p = 4;
     for (;;) {
       let c = a[i++];
       let k = kind[c];
       while (k < 2) {
-        out[p] = c;
+        d[p] = c; // stored always, kept if it is a digit
         p += k;
         c = a[i++];
         k = kind[c];
       }
       if (k === 2) break;
-      if (k === 3 && p === s && !plus) plus = true;
+      if (k === 3 && p === 4 && plus === 0) plus = 1;
       else {
         let state = next[what[c]];
         while (state < 18) state = next[state * 16 + what[a[i++]]];
-        good = state === 18;
+        if (state !== 18) p = 4; // no digits: INVALID
         break;
       }
     }
-    if (good) {
-      let q = s; // where the calling code begins
-      if (!plus) {
-        if (out[s] === 48) {
-          if (out[s + 1] === 48) q = s + 2;
-          else if (out[s + 1] === 49 && out[s + 2] === 49) q = s + 3;
-          else q = p;
-        } else if (p - s === 10 && out[s] > 49) {
-          out[o] = 43;
-          out[o + 1] = 49;
-          out[p] = 10;
-          o = p + 1;
-          continue;
-        }
-      }
-      if (p - q > 7) { // the shortest numbers have eight digits
-        const x = out[q];
-        const y = out[q + 1];
-        const z = out[q + 2];
-        const bits = plan[x * 100 + y * 10 + z - 5328];
-        const code = bits & 3;
-        let r = q + code; // where the national number begins
-        if ((bits & 4096) !== 0 && out[r] === 48) r++;
-        const size = p - r;
-        if (size < 12 && size > 5 && (bits >> size & 1) !== 0 && out[r] >= bits >> 13) {
-          const to = o + 1 + code;
-          for (let j = 0; j < 11; j++) out[to + j] = out[r + j]; // a fixed count predicts well
-          out[o] = 43;
-          out[o + 1] = x;
-          if (code > 1) {
-            out[o + 2] = y;
-            if (code > 2) out[o + 3] = z;
-          }
-          o = to + size;
-          out[o++] = 10;
-          continue;
-        }
-      }
+    // The number begins at q. Ten digits, no plus, the first 2 to 9: at the 1 before them.
+    const first = d[4];
+    const ten = (p ^ 14) - 1 >>> 31 & 49 - first >>> 31 & (plus ^ 1);
+    const q = 4 - ten + (lead[first * 100 + d[5] * 10 + d[6] - 5328 & 1023] & plus - 1);
+    const x = d[q];
+    const y = d[q + 1];
+    const z = d[q + 2];
+    const bits = plan[x * 100 + y * 10 + z - 5328 & 1023];
+    const code = bits >> 20;
+    let r = q + code; // the national number begins here, or after its trunk 0
+    r += bits >> 12 & d[r] - 49 >>> 31;
+    const size = p - r;
+    // An allowed length, from 0 to 11, and a first digit that is not too low.
+    if ((bits >> size & ((size | 11 - size) >>> 31 ^ 1) & (bits >> 13 & 127) - 1 - d[r] >>> 31) !== 0) {
+      out[o] = 43;
+      out[o + 1] = x;
+      out[o + 2] = y;
+      out[o + 3] = z;
+      o += 1 + code;
+      for (let j = 0; j < 11; j++) out[o + j] = d[r + j]; // a fixed count predicts well
+      o += size;
+      out[o++] = 10;
+    } else {
+      out[o] = 73;
+      out[o + 1] = 78;
+      out[o + 2] = 86;
+      out[o + 3] = 65;
+      out[o + 4] = 76;
+      out[o + 5] = 73;
+      out[o + 6] = 68;
+      out[o + 7] = 10;
+      o += 8;
     }
-    out[o] = 73;
-    out[o + 1] = 78;
-    out[o + 2] = 86;
-    out[o + 3] = 65;
-    out[o + 4] = 76;
-    out[o + 5] = 73;
-    out[o + 6] = 68;
-    out[o + 7] = 10;
-    o += 8;
   }
   return o;
 }
 
+// The file goes through one window: fresh memory costs time too.
+const WINDOW = 131072;
 const name = fs.readdirSync('/input')[0];
 const file = fs.openSync('/input/' + name, 'r');
-const size = fs.fstatSync(file).size;
-const text = new Uint8Array(size + 1);
-let have = 0;
-for (let got; have < size && (got = fs.readSync(file, text, have, size - have, null)) > 0;) have += got;
-if (have > 0 && text[have - 1] !== 10) text[have++] = 10;
-
-const answers = new Uint8Array(have * 8 + 80);
+const to = fs.openSync('/output/' + name.slice(0, -3) + '.out', 'w');
+const text = new Uint8Array(WINDOW + 1);
+const answers = new Uint8Array(WINDOW * 8 + 80);
+const digits = new Uint8Array(256 + 8);
+digits[3] = 49;
+let have = 0; // bytes read, up to the last line feed
+let kept = 0; // bytes of an unfinished line after them
 let at = 0;
 let total = 0;
+
+function fill() {
+  text.copyWithin(0, have, have + kept);
+  let size = kept;
+  for (;;) {
+    const got = fs.readSync(file, text, size, WINDOW - size, null);
+    if (got === 0) {
+      if (size > 0 && text[size - 1] !== 10) text[size++] = 10;
+      have = size;
+      break;
+    }
+    size += got;
+    have = text.lastIndexOf(10, size - 1) + 1;
+    if (have > 0) break;
+  }
+  kept = size - have;
+  at = 0;
+}
+
 function step(most) {
   let stop = Math.min(have, at + most);
   while (text[stop - 1] !== 10) stop++;
-  total = run(text, at, stop, answers, total);
+  total = run(text, at, stop, answers, total, digits, kind, plan, lead, what, next);
   at = stop;
 }
 
+fill();
 // A few short calls make V8 compile run() on its own thread. Scanning on in slow code meanwhile
 // would cost more CPU than it gets done, so leave the CPU to the compiler until a short call shows
 // that the fast code is in place. Only the time depends on this, never the answers.
@@ -171,14 +181,16 @@ if (have - at > 65536) {
   step(2048);
   const slow = process.hrtime(from)[1];
   for (let k = 0; k < 60 && at < have; k++) {
-    Atomics.wait(nap, 0, 0, 0.3);
+    Atomics.wait(nap, 0, 0, k === 0 ? 1.5 : 0.2);
     from = process.hrtime();
     step(1024);
     if (process.hrtime(from)[1] * 4 < slow) break;
   }
 }
-while (at < have) step(65536);
-
-const to = fs.openSync('/output/' + name.slice(0, -3) + '.out', 'w');
-for (let done = 0; done < total;) done += fs.writeSync(to, answers, done, total - done);
+while (have > 0) {
+  if (at < have) step(WINDOW);
+  for (let done = 0; done < total;) done += fs.writeSync(to, answers, done, total - done);
+  total = 0;
+  fill();
+}
 process.reallyExit(0);
