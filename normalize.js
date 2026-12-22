@@ -174,17 +174,19 @@ fill();
 // A few short calls make V8 compile run() on its own thread. Scanning on in slow code meanwhile
 // would cost more CPU than it gets done, so leave the CPU to the compiler until a short call shows
 // that the fast code is in place. Only the time depends on this, never the answers.
-for (let k = 0; k < 6 && at < have; k++) step(4096);
+let slow = 1e9; // the least time 4 KB took in slow code: one reading alone may be far too long
+function time(most) {
+  const from = process.hrtime();
+  step(most);
+  const [seconds, rest] = process.hrtime(from);
+  return seconds * 1e9 + rest;
+}
+for (let k = 0; k < 6 && at < have; k++) slow = Math.min(slow, time(4096));
 if (have - at > 65536) {
   const nap = new Int32Array(new SharedArrayBuffer(4));
-  let from = process.hrtime();
-  step(2048);
-  const slow = process.hrtime(from)[1];
   for (let k = 0; k < 60 && at < have; k++) {
     Atomics.wait(nap, 0, 0, k === 0 ? 1.5 : 0.2);
-    from = process.hrtime();
-    step(1024);
-    if (process.hrtime(from)[1] * 4 < slow) break;
+    if (time(1024) * 12 < slow) break; // a quarter of the bytes, and at least three times as fast
   }
 }
 while (have > 0) {
