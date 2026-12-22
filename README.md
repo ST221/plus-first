@@ -24,7 +24,9 @@ input line. The bounty's rules define the 46 calling codes, their trunk prefixes
   at random, so a branch there would be mispredicted all the time.
 - **One decision a line.** A table by the first three digits says what to drop (00, 011); a second
   one gives the size of the calling code, its trunk prefix, the allowed lengths and the lowest first
-  digit, packed into one integer. Arithmetic on these ends in a single test, good or INVALID.
+  digit, packed into one integer. Arithmetic on these ends
+  in 1 for good or 0 for INVALID. The word INVALID stands ready before the digits, and that number
+  only decides where the copy starts and how far the output moves on: no branch there either.
 - **A state table for extensions.** From the first letter or # on, a line runs through 18 states
   that accept x, ext, ext., extension or #, blanks, one to six digits, blanks.
 - **Small and early compiled.** A run lasts a few milliseconds, so V8's own work counts. V8 compiles a
