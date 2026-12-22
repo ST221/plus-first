@@ -70,9 +70,13 @@ for (let state = 10; state < 16; state++) {
 
 // Reads the lines of a from i to end, writes their answers to out from o on, returns the new o.
 // d holds a "1" at 3 and the digits of the line from 4 on. (x - 1 >>> 31 is 1 when x is 0, and
-// x - y >>> 31 is 1 when x is less than y.)
-function run(a, i, end, out, o, d, kind, plan, lead, what, next) {
+// x - y >>> 31 is 1 when x is less than y.) The first idle turns of the loop do nothing: see below.
+function run(a, i, end, out, o, d, kind, plan, lead, what, next, idle) {
   while (i < end) {
+    if (idle > 0) {
+      idle--;
+      continue;
+    }
     let plus = (a[i] ^ 43) - 1 >>> 31;
     i += plus;
     let p = 4;
@@ -142,7 +146,6 @@ const digits = new Uint8Array(256 + 8);
 digits[3] = 49;
 let have = 0; // bytes read, up to the last line feed
 let kept = 0; // bytes of an unfinished line after them
-let at = 0;
 let total = 0;
 
 function fill() {
@@ -160,37 +163,53 @@ function fill() {
     if (have > 0) break;
   }
   kept = size - have;
-  at = 0;
 }
 
-function step(most) {
-  let stop = Math.min(have, at + most);
-  while (text[stop - 1] !== 10) stop++;
-  total = run(text, at, stop, answers, total, digits, kind, plan, lead, what, next);
-  at = stop;
-}
+// V8 compiles run() on a thread of its own once the loop has gone round often enough, whatever the
+// turns did. Scanning the file until then, in slow code, takes more time than those lines are worth.
+// So a few made-up lines show V8 every path of the loop, idle turns bring it to the point of
+// compiling, and the CPU is left to the compiler until the idle turns get fast.
+// Only the time depends on this, never the answers.
+const TURNS = 1000; // with 2,000, V8 compiles the loop a second time
+const sample = Buffer.from(`+1 (212) 555-0123 x12
+020 7946-0018\t\r
+ (+44) (0)20 7946 0018
+0033 1 23 45 67 89#7 \n(415) 555.2671 ext. 9
+011 44 20 7946 0018 extension 123456
++49 abc
++999 1
+2125550123 ext
+12+3
+`);
 
-fill();
-// A few short calls make V8 compile run() on its own thread. Scanning on in slow code meanwhile
-// would cost more CPU than it gets done, so leave the CPU to the compiler until a short call shows
-// that the fast code is in place. Only the time depends on this, never the answers.
-let slow = 1e9; // the least time 4 KB took in slow code: one reading alone may be far too long
-function time(most) {
+function idleTurns(lines) {
   const from = process.hrtime();
-  step(most);
+  run(lines, 0, 1, answers, 0, digits, kind, plan, lead, what, next, TURNS); // then one line
   const [seconds, rest] = process.hrtime(from);
   return seconds * 1e9 + rest;
 }
-for (let k = 0; k < 6 && at < have; k++) slow = Math.min(slow, time(4096));
-if (have - at > 65536) {
+
+function warmUp() {
+  const lines = new Uint8Array(sample);
+  let slow = 1e9; // the least time in slow code: one reading alone may be far too long
+  for (let k = 0; k < 4; k++) {
+    const time = idleTurns(lines);
+    if (k === 3 && time * 2 < slow) return; // compiled already: this thread was held up
+    slow = Math.min(slow, time);
+    // Not the first time only: V8 starts to note what it sees after a call or two.
+    run(lines, 0, lines.length, answers, 0, digits, kind, plan, lead, what, next, 0);
+  }
   const nap = new Int32Array(new SharedArrayBuffer(4));
-  for (let k = 0; k < 60 && at < have; k++) {
-    Atomics.wait(nap, 0, 0, k === 0 ? 1.5 : 0.2);
-    if (time(1024) * 12 < slow) break; // a quarter of the bytes, and at least three times as fast
+  for (let k = 0; k < 40; k++) {
+    Atomics.wait(nap, 0, 0, k === 0 ? 2 : 0.2);
+    if (idleTurns(lines) * 2 < slow) break;
   }
 }
+
+fill();
+if (have > 65536) warmUp();
 while (have > 0) {
-  if (at < have) step(WINDOW);
+  total = run(text, 0, have, answers, 0, digits, kind, plan, lead, what, next, 0);
   for (let done = 0; done < total;) done += fs.writeSync(to, answers, done, total - done);
   total = 0;
   fill();

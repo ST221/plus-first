@@ -27,7 +27,8 @@ input line. The bounty's rules define the 46 calling codes, their trunk prefixes
   digit, packed into one integer. Arithmetic on these ends in a single test, good or INVALID.
 - **A state table for extensions.** From the first letter or # on, a line runs through 18 states
   that accept x, ext, ext., extension or #, blanks, one to six digits, blanks.
-- **Small and early compiled.** A run lasts a few milliseconds, so V8's own work counts. A few short
-  calls get the loop compiled early, and the program leaves the CPU to the compiler until the fast
-  code is in place, in place of scanning on in slow code. That changes the time only, never the answers.
+- **Small and early compiled.** A run lasts a few milliseconds, so V8's own work counts. V8 compiles a
+  loop once it has gone round often enough, so a few made-up lines show it every path and idle turns
+  do the rest; none of the file is scanned in slow code. The program then leaves the CPU to the
+  compiler until the idle turns get fast. That changes the time only, never the answers.
 - `main.ts` is one line, because Node strips types at every start.
